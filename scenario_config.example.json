@@ -1,0 +1,20 @@
+{
+  "weeks": 60,
+  "train_weeks": 36,
+  "capacity_minutes_per_week": 3000.0,
+  "material_lead_time": 2,
+  "production_lead_time": 1,
+  "purchase_order_cost": 25.0,
+  "component_unit_costs": {
+    "C01": 8.0,
+    "C02": 6.0,
+    "C03": 4.0,
+    "C04": 9.0
+  },
+  "component_holding_cost_per_unit_week": {
+    "C01": 0.16,
+    "C02": 0.12,
+    "C03": 0.08,
+    "C04": 0.18
+  }
+}

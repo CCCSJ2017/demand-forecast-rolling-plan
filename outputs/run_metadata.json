@@ -1,0 +1,13 @@
+{
+  "seed": 2026,
+  "train_weeks": 36,
+  "weeks": 60,
+  "production_lead_time": 1,
+  "material_lead_time": 2,
+  "policies": [
+    "Baseline-naive",
+    "Rolling-best",
+    "Rolling-optimized"
+  ],
+  "replications": 0
+}

@@ -1,0 +1,4 @@
+"""Demand forecasting and rolling production planning package."""
+
+__version__ = "0.3.0"
+

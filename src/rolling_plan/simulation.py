@@ -1,0 +1,331 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import replace
+from typing import Any
+
+import pandas as pd
+
+from .planning import RollingPlanner
+from .schemas import ForecastBundle, PolicyResult, Scenario
+
+
+def _empty_product_dict(scenario: Scenario) -> dict[str, float]:
+    return {product.sku: 0.0 for product in scenario.products}
+
+
+def _execute_production(
+    scenario: Scenario,
+    planner: RollingPlanner,
+    requested: dict[str, int],
+    component_inventory: dict[str, float],
+) -> tuple[
+    dict[str, int],
+    dict[str, float],
+    float,
+    dict[str, int],
+    dict[str, int],
+    dict[str, int],
+]:
+    """Execute a production order and attribute each shortfall to one binding constraint."""
+
+    actual: dict[str, int] = {product.sku: 0 for product in scenario.products}
+    material_shortage: dict[str, int] = {product.sku: 0 for product in scenario.products}
+    capacity_shortage: dict[str, int] = {product.sku: 0 for product in scenario.products}
+    combined_shortage: dict[str, int] = {product.sku: 0 for product in scenario.products}
+    remaining_minutes = scenario.capacity_minutes_per_week
+
+    order = sorted(requested, key=lambda item: (-planner._priority(item, requested[item]), item))
+    for sku in order:
+        product = scenario.product_map[sku]
+        max_by_capacity = int((max(0.0, remaining_minutes) + 1e-9) // product.production_minutes)
+        max_by_material = min(
+            (
+                int(component_inventory.get(component, 0.0) // units)
+                for component, units in product.bom.items()
+            ),
+            default=10**9,
+        )
+        requested_quantity = max(0, int(requested.get(sku, 0)))
+        quantity = min(requested_quantity, max_by_capacity, max_by_material)
+        actual[sku] = quantity
+        remaining_minutes -= quantity * product.production_minutes
+        for component, units in product.bom.items():
+            component_inventory[component] = component_inventory.get(component, 0.0) - quantity * units
+
+        shortfall = requested_quantity - quantity
+        if shortfall <= 0:
+            continue
+        if max_by_material < max_by_capacity:
+            material_shortage[sku] = shortfall
+        elif max_by_capacity < max_by_material:
+            capacity_shortage[sku] = shortfall
+        else:
+            combined_shortage[sku] = shortfall
+
+    capacity_used = scenario.capacity_minutes_per_week - remaining_minutes
+    return (
+        actual,
+        component_inventory,
+        capacity_used,
+        material_shortage,
+        capacity_shortage,
+        combined_shortage,
+    )
+
+
+def run_policy(
+    scenario: Scenario,
+    forecast_bundle: ForecastBundle,
+    policy_name: str,
+    capacity_multiplier: float = 1.0,
+) -> PolicyResult:
+    if capacity_multiplier <= 0:
+        raise ValueError("capacity_multiplier must be positive")
+    if scenario.production_lead_time < 1:
+        raise ValueError("production_lead_time must be at least 1")
+    active_scenario = replace(
+        scenario,
+        capacity_minutes_per_week=scenario.capacity_minutes_per_week * capacity_multiplier,
+    )
+    planner = RollingPlanner(active_scenario, forecast_bundle, policy_name)
+    finished_inventory = dict(active_scenario.initial_finished_inventory)
+    component_inventory = dict(active_scenario.initial_component_inventory)
+    pending_production: dict[int, dict[str, int]] = defaultdict(dict)
+    pending_capacity_gap: dict[int, dict[str, int]] = defaultdict(dict)
+    pending_material_gap: dict[int, dict[str, int]] = defaultdict(dict)
+    pending_material: dict[int, dict[str, float]] = defaultdict(dict)
+    finished_receipts: dict[int, dict[str, int]] = defaultdict(dict)
+    production_rows: list[dict[str, Any]] = []
+    material_rows: list[dict[str, Any]] = []
+    inventory_rows: list[dict[str, Any]] = []
+    previous_plan = {product.sku: 0 for product in active_scenario.products}
+    total_plan_change = 0.0
+    eval_weeks = range(active_scenario.train_weeks, active_scenario.weeks)
+    total_capacity_used = 0.0
+    total_material_shortage = 0
+    total_capacity_shortage = 0
+    total_combined_shortage = 0
+    total_planned_capacity_gap = 0
+    total_planned_material_gap = 0
+    total_demand = 0.0
+    total_sales = 0.0
+    total_sales_value = 0.0
+    total_cogs = 0.0
+    total_lost = 0.0
+    total_production_cost = 0.0
+    total_purchase_cost = 0.0
+    total_finished_holding_cost = 0.0
+    total_component_holding_cost = 0.0
+    total_lost_sales_cost = 0.0
+    stockout_sku_weeks = 0
+
+    for week in eval_weeks:
+        component_receipts = pending_material.pop(week, {})
+        for component, quantity in component_receipts.items():
+            component_inventory[component] = component_inventory.get(component, 0.0) + quantity
+
+        requested = pending_production.pop(week, _empty_product_dict(active_scenario))
+        requested = {sku: int(quantity) for sku, quantity in requested.items()}
+        planned_capacity_gap = pending_capacity_gap.pop(week, _empty_product_dict(active_scenario))
+        planned_material_gap = pending_material_gap.pop(week, _empty_product_dict(active_scenario))
+        total_planned_capacity_gap += sum(planned_capacity_gap.values())
+        total_planned_material_gap += sum(planned_material_gap.values())
+        (
+            actual_production,
+            component_inventory,
+            capacity_used,
+            material_shortage_by_sku,
+            capacity_shortage_by_sku,
+            combined_shortage_by_sku,
+        ) = _execute_production(
+            active_scenario,
+            planner,
+            requested,
+            component_inventory,
+        )
+        total_capacity_used += capacity_used
+        total_material_shortage += sum(material_shortage_by_sku.values())
+        total_capacity_shortage += sum(capacity_shortage_by_sku.values())
+        total_combined_shortage += sum(combined_shortage_by_sku.values())
+        for sku, quantity in actual_production.items():
+            product = active_scenario.product_map[sku]
+            if quantity:
+                finished_receipts[week + active_scenario.production_lead_time][sku] = (
+                    finished_receipts[week + active_scenario.production_lead_time].get(sku, 0) + quantity
+                )
+            requested_quantity = requested.get(sku, 0)
+            production_rows.append(
+                {
+                    "policy": policy_name,
+                    "week": week,
+                    "sku": sku,
+                    "requested_production": requested_quantity,
+                    "actual_production": quantity,
+                    "production_minutes": quantity * product.production_minutes,
+                    "shortage_units": max(0, requested_quantity - quantity),
+                    "planned_capacity_gap_units": planned_capacity_gap.get(sku, 0),
+                    "planned_material_gap_units": planned_material_gap.get(sku, 0),
+                    "material_shortage_units": material_shortage_by_sku.get(sku, 0),
+                    "capacity_shortage_units": capacity_shortage_by_sku.get(sku, 0),
+                    "combined_shortage_units": combined_shortage_by_sku.get(sku, 0),
+                }
+            )
+            total_production_cost += quantity * product.unit_cost
+
+        finished_receipts_this_week = finished_receipts.pop(week, {})
+        for sku, quantity in finished_receipts_this_week.items():
+            finished_inventory[sku] = finished_inventory.get(sku, 0.0) + quantity
+
+        demand_row = active_scenario.demand.loc[week]
+        week_demand = 0.0
+        week_sales = 0.0
+        for product in active_scenario.products:
+            sku = product.sku
+            demand = float(demand_row[sku])
+            sales = min(finished_inventory.get(sku, 0.0), demand)
+            lost = max(0.0, demand - sales)
+            finished_inventory[sku] = max(0.0, finished_inventory.get(sku, 0.0) - sales)
+            week_demand += demand
+            week_sales += sales
+            total_sales_value += sales * product.unit_value
+            total_cogs += sales * product.unit_cost
+            total_lost_sales_cost += lost * product.shortage_cost_per_unit
+            holding_cost = finished_inventory[sku] * product.holding_cost_per_unit_week
+            total_finished_holding_cost += holding_cost
+            if lost > 0:
+                stockout_sku_weeks += 1
+            inventory_rows.append(
+                {
+                    "policy": policy_name,
+                    "week": week,
+                    "record_type": "finished",
+                    "item": sku,
+                    "demand": demand,
+                    "sales": sales,
+                    "lost_sales": lost,
+                    "receipt_quantity": float(finished_receipts_this_week.get(sku, 0)),
+                    "production_received": float(finished_receipts_this_week.get(sku, 0)),
+                    "ending_inventory": finished_inventory[sku],
+                    "ending_inventory_value": finished_inventory[sku] * product.unit_cost,
+                    "holding_cost": holding_cost,
+                }
+            )
+        total_demand += week_demand
+        total_sales += week_sales
+        total_lost += week_demand - week_sales
+
+        history = active_scenario.demand.iloc[: week + 1].copy()
+        plan = planner.plan(
+            week=week,
+            history=history,
+            finished_inventory=finished_inventory,
+            component_inventory=component_inventory,
+            pending_production=pending_production,
+            pending_material=pending_material,
+        )
+        next_week = week + 1
+        pending_production[next_week] = plan["first_week_production"]
+        pending_capacity_gap[next_week] = plan["first_week_capacity_gap"]
+        pending_material_gap[next_week] = plan["first_week_material_gap"]
+        arrival_week = week + active_scenario.material_lead_time
+        for component, quantity in plan["material_order"].items():
+            if quantity <= 0:
+                continue
+            pending_material[arrival_week][component] = pending_material[arrival_week].get(component, 0.0) + quantity
+            unit_cost = active_scenario.component_unit_costs.get(component, 0.0)
+            order_cost = quantity * unit_cost + active_scenario.purchase_order_cost
+            total_purchase_cost += order_cost
+            material_rows.append(
+                {
+                    "policy": policy_name,
+                    "order_week": week,
+                    "arrival_week": arrival_week,
+                    "component": component,
+                    "order_quantity": quantity,
+                    "unit_cost": unit_cost,
+                    "purchase_cost": order_cost,
+                }
+            )
+        current_plan = plan["first_week_production"]
+        total_plan_change += sum(abs(current_plan[sku] - previous_plan.get(sku, 0)) for sku in current_plan)
+        previous_plan = current_plan.copy()
+        for component, quantity in component_inventory.items():
+            holding_cost = quantity * active_scenario.component_holding_cost_per_unit_week.get(component, 0.0)
+            total_component_holding_cost += holding_cost
+            inventory_rows.append(
+                {
+                    "policy": policy_name,
+                    "week": week,
+                    "record_type": "component",
+                    "item": component,
+                    "demand": 0.0,
+                    "sales": 0.0,
+                    "lost_sales": 0.0,
+                    "receipt_quantity": float(component_receipts.get(component, 0.0)),
+                    "production_received": 0.0,
+                    "ending_inventory": quantity,
+                    "ending_inventory_value": quantity * active_scenario.component_unit_costs.get(component, 0.0),
+                    "holding_cost": holding_cost,
+                }
+            )
+
+    weeks_evaluated = max(1, active_scenario.weeks - active_scenario.train_weeks)
+    inventory_trace = pd.DataFrame(inventory_rows)
+    finished_trace = inventory_trace[inventory_trace["record_type"] == "finished"]
+    component_trace = inventory_trace[inventory_trace["record_type"] == "component"]
+    finished_weekly = finished_trace.groupby("week")["ending_inventory"].sum()
+    component_weekly = component_trace.groupby("week")["ending_inventory"].sum()
+    finished_value_weekly = finished_trace.groupby("week")["ending_inventory_value"].sum()
+    average_finished_inventory = float(finished_weekly.mean()) if not finished_weekly.empty else 0.0
+    average_component_inventory = float(component_weekly.mean()) if not component_weekly.empty else 0.0
+    average_finished_inventory_value = float(finished_value_weekly.mean()) if not finished_value_weekly.empty else 0.0
+    period_inventory_turns = total_cogs / max(average_finished_inventory_value, 1.0)
+    annualized_inventory_turns = period_inventory_turns * 52.0 / weeks_evaluated
+    service_level = 1.0 - stockout_sku_weeks / max(1, weeks_evaluated * len(active_scenario.products))
+    fill_rate = total_sales / max(total_demand, 1.0)
+    total_cost = (
+        total_production_cost
+        + total_purchase_cost
+        + total_finished_holding_cost
+        + total_component_holding_cost
+        + total_lost_sales_cost
+    )
+    metrics = {
+        "policy": policy_name,
+        "weeks_evaluated": weeks_evaluated,
+        "total_demand": total_demand,
+        "total_sales": total_sales,
+        "total_sales_value": total_sales_value,
+        "total_cogs": total_cogs,
+        "lost_sales": total_lost,
+        "fill_rate": fill_rate,
+        "service_level": service_level,
+        "stockout_sku_weeks": stockout_sku_weeks,
+        "average_finished_inventory": average_finished_inventory,
+        "average_finished_inventory_value": average_finished_inventory_value,
+        "average_component_inventory": average_component_inventory,
+        "period_inventory_turns": period_inventory_turns,
+        "inventory_turns": annualized_inventory_turns,
+        "capacity_utilization": total_capacity_used / max(active_scenario.capacity_minutes_per_week * weeks_evaluated, 1.0),
+        "material_shortage_units": total_material_shortage,
+        "capacity_shortage_units": total_capacity_shortage,
+        "combined_shortage_units": total_combined_shortage,
+        "planned_capacity_gap_units": total_planned_capacity_gap,
+        "planned_material_gap_units": total_planned_material_gap,
+        "plan_change_units": total_plan_change,
+        "production_cost": total_production_cost,
+        "purchase_cost": total_purchase_cost,
+        "finished_holding_cost": total_finished_holding_cost,
+        "component_holding_cost": total_component_holding_cost,
+        "lost_sales_cost": total_lost_sales_cost,
+        "total_cost": total_cost,
+    }
+    return PolicyResult(
+        policy_name=policy_name,
+        production_plan=pd.DataFrame(production_rows),
+        material_plan=pd.DataFrame(material_rows),
+        inventory_trace=inventory_trace,
+        metrics=metrics,
+    )
+

@@ -1,0 +1,10 @@
+{
+  "dataset": "M4 Weekly",
+  "series_evaluated": 3,
+  "selected_mean_wape": 0.021154759531090635,
+  "selected_median_wape": 0.020432002779405975,
+  "seasonal_naive_mean_wape": 0.0427574500450034,
+  "selected_mean_smape": 0.021335402218587114,
+  "seasonal_naive_mean_smape": 0.041867994016319666,
+  "selected_win_rate": 1.0
+}

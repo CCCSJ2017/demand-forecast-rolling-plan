@@ -1,0 +1,161 @@
+{
+  "name": "Multi-SKU actuator production planning cell",
+  "weeks": 60,
+  "train_weeks": 36,
+  "forecast_horizon": 4,
+  "capacity_minutes_per_week": 3000.0,
+  "material_lead_time": 2,
+  "production_lead_time": 1,
+  "component_unit_costs": {
+    "C01": 8.0,
+    "C02": 6.0,
+    "C03": 4.0,
+    "C04": 9.0
+  },
+  "component_holding_cost_per_unit_week": {
+    "C01": 0.16,
+    "C02": 0.12,
+    "C03": 0.08,
+    "C04": 0.18
+  },
+  "purchase_order_cost": 25.0,
+  "products": [
+    {
+      "sku": "SKU-A01",
+      "family": "A",
+      "production_minutes": 3.2,
+      "bom": {
+        "C01": 1,
+        "C02": 1
+      },
+      "unit_value": 120.0,
+      "unit_cost": 62.0,
+      "holding_cost_per_unit_week": 0.18,
+      "shortage_cost_per_unit": 180.0,
+      "setup_cost": 50.0
+    },
+    {
+      "sku": "SKU-A02",
+      "family": "A",
+      "production_minutes": 2.8,
+      "bom": {
+        "C01": 1,
+        "C03": 1
+      },
+      "unit_value": 105.0,
+      "unit_cost": 55.0,
+      "holding_cost_per_unit_week": 0.16,
+      "shortage_cost_per_unit": 160.0,
+      "setup_cost": 50.0
+    },
+    {
+      "sku": "SKU-B01",
+      "family": "B",
+      "production_minutes": 4.1,
+      "bom": {
+        "C01": 2,
+        "C02": 1,
+        "C04": 1
+      },
+      "unit_value": 165.0,
+      "unit_cost": 88.0,
+      "holding_cost_per_unit_week": 0.24,
+      "shortage_cost_per_unit": 220.0,
+      "setup_cost": 65.0
+    },
+    {
+      "sku": "SKU-B02",
+      "family": "B",
+      "production_minutes": 3.6,
+      "bom": {
+        "C02": 1,
+        "C03": 1,
+        "C04": 1
+      },
+      "unit_value": 145.0,
+      "unit_cost": 78.0,
+      "holding_cost_per_unit_week": 0.21,
+      "shortage_cost_per_unit": 200.0,
+      "setup_cost": 65.0
+    },
+    {
+      "sku": "SKU-B03",
+      "family": "B",
+      "production_minutes": 4.6,
+      "bom": {
+        "C01": 1,
+        "C03": 2,
+        "C04": 1
+      },
+      "unit_value": 180.0,
+      "unit_cost": 96.0,
+      "holding_cost_per_unit_week": 0.27,
+      "shortage_cost_per_unit": 240.0,
+      "setup_cost": 65.0
+    },
+    {
+      "sku": "SKU-C01",
+      "family": "C",
+      "production_minutes": 2.3,
+      "bom": {
+        "C02": 1,
+        "C04": 1
+      },
+      "unit_value": 88.0,
+      "unit_cost": 46.0,
+      "holding_cost_per_unit_week": 0.14,
+      "shortage_cost_per_unit": 130.0,
+      "setup_cost": 35.0
+    },
+    {
+      "sku": "SKU-C02",
+      "family": "C",
+      "production_minutes": 2.0,
+      "bom": {
+        "C01": 1,
+        "C04": 1
+      },
+      "unit_value": 76.0,
+      "unit_cost": 40.0,
+      "holding_cost_per_unit_week": 0.12,
+      "shortage_cost_per_unit": 115.0,
+      "setup_cost": 35.0
+    },
+    {
+      "sku": "SKU-C03",
+      "family": "C",
+      "production_minutes": 1.6,
+      "bom": {
+        "C03": 1
+      },
+      "unit_value": 58.0,
+      "unit_cost": 31.0,
+      "holding_cost_per_unit_week": 0.1,
+      "shortage_cost_per_unit": 90.0,
+      "setup_cost": 25.0
+    }
+  ],
+  "components": [
+    "C01",
+    "C02",
+    "C03",
+    "C04"
+  ],
+  "initial_finished_inventory": {
+    "SKU-A01": 105.0,
+    "SKU-A02": 73.0,
+    "SKU-B01": 58.0,
+    "SKU-B02": 48.0,
+    "SKU-B03": 33.0,
+    "SKU-C01": 25.0,
+    "SKU-C02": 21.0,
+    "SKU-C03": 10.0
+  },
+  "initial_component_inventory": {
+    "C01": 284.0,
+    "C02": 193.0,
+    "C03": 157.0,
+    "C04": 151.0
+  },
+  "seed": 2026
+}

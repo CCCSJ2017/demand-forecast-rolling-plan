@@ -117,4 +117,5 @@ class PolicyResult:
     material_plan: pd.DataFrame
     inventory_trace: pd.DataFrame
     metrics: dict[str, Any]
+    events: pd.DataFrame = field(default_factory=pd.DataFrame)
 

@@ -1,0 +1,16 @@
+{
+  "version": "2.1.0",
+  "quick_mode": false,
+  "seed_count": 3,
+  "closed_loop_note": "MOQ/freeze and supplier delays now change executable production/material receipts.",
+  "customer_order_otif": {
+    "order_count": 183,
+    "otif_order_rate": 0.5956284153005464,
+    "full_fill_rate": 0.795943034316044,
+    "short_orders": 74,
+    "granularity": "one synthetic customer order per positive SKU-week demand bucket"
+  },
+  "aps_orders": 173,
+  "supplier_delay_events": 33,
+  "mps_round_up_units": 864
+}

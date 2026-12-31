@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "demand-forecast-rolling-plan"
-version = "0.5.0"
+version = "2.0.0"
 description = "Demand forecasting, MRP and rolling production planning simulation"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26", "pandas>=2.1", "matplotlib>=3.8", "scipy>=1.13"]

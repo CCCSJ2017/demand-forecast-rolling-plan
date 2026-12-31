@@ -1,0 +1,20 @@
+{
+  "version": "2.2.0",
+  "quick_mode": false,
+  "seeds": [
+    2026,
+    2027,
+    2028
+  ],
+  "backlog": "Enabled only in delay/backlog scenarios; baseline preserves lost-sales semantics.",
+  "kitting": "FIFO weekly component allocation; not lot-level ERP pegging.",
+  "setup": "Family setup minutes/cost are included in capacity use and total cost.",
+  "import_validation_demo_errors": [],
+  "outputs": [
+    "closed_loop_v22_summary.csv",
+    "paired_seed_statistics.csv",
+    "customer_order_fulfillment.csv",
+    "order_kitting_v22.csv",
+    "aps_production_orders_v22.csv"
+  ]
+}

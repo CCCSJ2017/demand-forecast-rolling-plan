@@ -279,22 +279,42 @@ class RollingPlanner:
                 gross[component] += quantity * units_per_product
         return {component: gross[component] for component in self.scenario.components}
 
+    def _apply_lot_sizing(
+        self,
+        production: dict[str, int],
+        moq_by_family: dict[str, int] | None,
+    ) -> dict[str, int]:
+        if not moq_by_family:
+            return dict(production)
+        rounded: dict[str, int] = {}
+        for sku, quantity in production.items():
+            quantity = max(0, int(quantity))
+            if quantity <= 0:
+                rounded[sku] = 0
+                continue
+            family = self.scenario.product_map[sku].family
+            moq = max(1, int(moq_by_family.get(family, 1)))
+            rounded[sku] = int(math.ceil(quantity / moq) * moq)
+        return rounded
+
     def _time_phased_material_order(
         self,
         week: int,
         future_plan: dict[int, dict[str, int]],
         component_inventory: dict[str, float],
         pending_material: dict[int, dict[str, float]],
+        future_supply: dict[int, dict[str, float]] | None = None,
     ) -> dict[str, float]:
         """Release one order this week for the exact material position at its arrival week."""
 
+        supply_by_week = future_supply if future_supply is not None else pending_material
         projected = {
             component: float(component_inventory.get(component, 0.0))
             for component in self.scenario.components
         }
         arrival_week = week + self.scenario.material_lead_time
         for target_week in sorted(future_plan):
-            for component, quantity in pending_material.get(target_week, {}).items():
+            for component, quantity in supply_by_week.get(target_week, {}).items():
                 projected[component] += quantity
             gross = self._gross_components(future_plan[target_week])
             for component in self.scenario.components:
@@ -314,6 +334,8 @@ class RollingPlanner:
         component_inventory: dict[str, float],
         pending_production: dict[int, dict[str, int]],
         pending_material: dict[int, dict[str, float]],
+        future_supply: dict[int, dict[str, float]] | None = None,
+        moq_by_family: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         forecast = rolling_forecast(history, self.model_map, self.scenario.forecast_horizon)
         safety = self._safety_stock()
@@ -326,13 +348,14 @@ class RollingPlanner:
         future_plan: dict[int, dict[str, int]] = {}
         capacity_gaps: dict[int, dict[str, int]] = {}
         material_gaps: dict[int, dict[str, int]] = {}
+        supply_by_week = future_supply if future_supply is not None else pending_material
         projected_components = {
             component: float(component_inventory.get(component, 0.0))
             for component in self.scenario.components
         }
         for offset in range(1, self.scenario.forecast_horizon + 1):
             target_week = week + offset
-            for component, quantity in pending_material.get(target_week, {}).items():
+            for component, quantity in supply_by_week.get(target_week, {}).items():
                 projected_components[component] = projected_components.get(component, 0.0) + quantity
             for sku, quantity in pending_production.get(target_week, {}).items():
                 projected_inventory[sku] = projected_inventory.get(sku, 0.0) + quantity
@@ -343,6 +366,13 @@ class RollingPlanner:
                 )
                 for sku in self.model_map
             }
+            if moq_by_family:
+                for sku, net_requirement in list(required.items()):
+                    if net_requirement <= 0:
+                        continue
+                    family = self.scenario.product_map[sku].family
+                    moq = max(1, int(moq_by_family.get(family, 1)))
+                    required[sku] = float(math.ceil(net_requirement / moq) * moq)
             # Only the committed first week is constrained by currently known
             # component availability. Later weeks are tentative demand plans.
             # Their material is released by the time-phased MRP calculation
@@ -366,6 +396,10 @@ class RollingPlanner:
                     }
             else:
                 production, capacity_gap, material_gap = self._allocate_capacity(required, allocation_components)
+            if moq_by_family and offset > 1 and multi_period_plan is not None:
+                # Later buckets are tentative; express their planned lot size
+                # for MRP while the committed first bucket is capacity/material checked.
+                production = self._apply_lot_sizing(production, moq_by_family)
             future_plan[target_week] = production
             capacity_gaps[target_week] = capacity_gap
             material_gaps[target_week] = material_gap
@@ -383,6 +417,7 @@ class RollingPlanner:
             future_plan,
             component_inventory,
             pending_material,
+            future_supply=supply_by_week,
         )
         first_week = future_plan.get(week + 1, {product.sku: 0 for product in self.scenario.products})
         first_week_gap = capacity_gaps.get(week + 1, {product.sku: 0 for product in self.scenario.products})

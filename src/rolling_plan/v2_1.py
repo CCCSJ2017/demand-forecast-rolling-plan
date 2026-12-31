@@ -83,7 +83,8 @@ def export_aps_orders_v21(
     rows: list[dict[str, object]] = []
     for row in planned.itertuples():
         quantity = int(getattr(row, quantity_column))
-        family = str(row.sku).split("-")[1] if "-" in str(row.sku) else "A"
+        sku_code = str(row.sku).split("-")[1] if "-" in str(row.sku) else "A"
+        family = sku_code[0] if sku_code else "A"
         release_week = int(row.week)
         rows.append(
             {

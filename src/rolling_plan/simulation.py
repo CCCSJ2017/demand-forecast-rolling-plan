@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import replace
 from typing import Any
 
@@ -26,20 +26,26 @@ def _execute_production(
     float,
     dict[str, int],
     dict[str, int],
-    dict[str, int],
+    float,
+    float,
 ]:
-    """Execute a production order and attribute each shortfall to one binding constraint."""
+    """Execute production and attribute shortfalls to material or capacity."""
 
     actual: dict[str, int] = {product.sku: 0 for product in scenario.products}
     material_shortage: dict[str, int] = {product.sku: 0 for product in scenario.products}
     capacity_shortage: dict[str, int] = {product.sku: 0 for product in scenario.products}
     combined_shortage: dict[str, int] = {product.sku: 0 for product in scenario.products}
     remaining_minutes = scenario.capacity_minutes_per_week
+    setup_minutes = 0.0
+    setup_cost = 0.0
 
     order = sorted(requested, key=lambda item: (-planner._priority(item, requested[item]), item))
     for sku in order:
         product = scenario.product_map[sku]
-        max_by_capacity = int((max(0.0, remaining_minutes) + 1e-9) // product.production_minutes)
+        requested_quantity = max(0, int(requested.get(sku, 0)))
+        required_setup_minutes = product.setup_time_min if requested_quantity > 0 else 0.0
+        available_run_minutes = max(0.0, remaining_minutes - required_setup_minutes)
+        max_by_capacity = int((available_run_minutes + 1e-9) // product.production_minutes)
         max_by_material = min(
             (
                 int(component_inventory.get(component, 0.0) // units)
@@ -47,10 +53,14 @@ def _execute_production(
             ),
             default=10**9,
         )
-        requested_quantity = max(0, int(requested.get(sku, 0)))
         quantity = min(requested_quantity, max_by_capacity, max_by_material)
         actual[sku] = quantity
-        remaining_minutes -= quantity * product.production_minutes
+        if quantity > 0:
+            remaining_minutes -= required_setup_minutes + quantity * product.production_minutes
+            setup_minutes += required_setup_minutes
+            setup_cost += product.setup_cost
+        else:
+            max_by_capacity = 0
         for component, units in product.bom.items():
             component_inventory[component] = component_inventory.get(component, 0.0) - quantity * units
 
@@ -72,6 +82,8 @@ def _execute_production(
         material_shortage,
         capacity_shortage,
         combined_shortage,
+        setup_minutes,
+        setup_cost,
     )
 
 
@@ -84,6 +96,7 @@ def run_policy(
     frozen_weeks: int = 1,
     moq_by_family: dict[str, int] | None = None,
     supplier_delay_weeks: dict[str, int] | None = None,
+    backlog_enabled: bool = False,
 ) -> PolicyResult:
     if capacity_multiplier <= 0:
         raise ValueError("capacity_multiplier must be positive")
@@ -106,6 +119,9 @@ def run_policy(
     pending_material: dict[int, dict[str, float]] = defaultdict(dict)
     delayed_material_queue: dict[int, dict[str, float]] = defaultdict(dict)
     finished_receipts: dict[int, dict[str, int]] = defaultdict(dict)
+    customer_order_queues: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+    customer_order_rows: list[dict[str, Any]] = []
+    ending_backlog_by_sku: dict[str, float] = defaultdict(float)
     production_rows: list[dict[str, Any]] = []
     material_rows: list[dict[str, Any]] = []
     inventory_rows: list[dict[str, Any]] = []
@@ -132,10 +148,15 @@ def run_policy(
     total_cogs = 0.0
     total_lost = 0.0
     total_production_cost = 0.0
+    total_setup_cost = 0.0
+    total_setup_minutes = 0.0
     total_purchase_cost = 0.0
     total_finished_holding_cost = 0.0
     total_component_holding_cost = 0.0
     total_lost_sales_cost = 0.0
+    total_late_penalty_cost = 0.0
+    total_backlog_unit_weeks = 0.0
+    total_backlog_shipped = 0.0
     stockout_sku_weeks = 0
 
     for week in eval_weeks:
@@ -206,6 +227,8 @@ def run_policy(
             material_shortage_by_sku,
             capacity_shortage_by_sku,
             combined_shortage_by_sku,
+            setup_minutes_by_run,
+            setup_cost_by_run,
         ) = _execute_production(
             active_scenario,
             planner,
@@ -213,6 +236,8 @@ def run_policy(
             component_inventory,
         )
         total_capacity_used += capacity_used
+        total_setup_minutes += setup_minutes_by_run
+        total_setup_cost += setup_cost_by_run
         total_material_shortage += sum(material_shortage_by_sku.values())
         total_capacity_shortage += sum(capacity_shortage_by_sku.values())
         total_combined_shortage += sum(combined_shortage_by_sku.values())
@@ -234,6 +259,8 @@ def run_policy(
                     "mps_lot_increment_units": mps_lot_increments.get(sku, 0),
                     "actual_production": quantity,
                     "production_minutes": quantity * product.production_minutes,
+                    "setup_minutes": product.setup_time_min if quantity > 0 else 0.0,
+                    "setup_cost": product.setup_cost if quantity > 0 else 0.0,
                     "shortage_units": max(0, requested_quantity - quantity),
                     "planned_capacity_gap_units": planned_capacity_gap.get(sku, 0),
                     "planned_material_gap_units": planned_material_gap.get(sku, 0),
@@ -254,18 +281,87 @@ def run_policy(
         for product in active_scenario.products:
             sku = product.sku
             demand = float(demand_row[sku])
-            sales = min(finished_inventory.get(sku, 0.0), demand)
-            lost = max(0.0, demand - sales)
-            finished_inventory[sku] = max(0.0, finished_inventory.get(sku, 0.0) - sales)
+            available_inventory = max(0.0, finished_inventory.get(sku, 0.0))
+            starting_backlog = float(ending_backlog_by_sku.get(sku, 0.0))
+            shipped = 0.0
+            lost = 0.0
+            ending_backlog = 0.0
+
+            if backlog_enabled:
+                if demand > 0:
+                    customer_order_queues[sku].append(
+                        {
+                            "order_id": f"CO-W{week:02d}-{sku}",
+                            "sku": sku,
+                            "requested_week": week,
+                            "due_week": week,
+                            "requested_qty": demand,
+                            "shipped_qty": 0.0,
+                        }
+                    )
+                remaining_inventory = available_inventory
+                queue = customer_order_queues[sku]
+                while queue and remaining_inventory > 1e-9:
+                    order = queue[0]
+                    order_remaining = order["requested_qty"] - order["shipped_qty"]
+                    ship_qty = min(remaining_inventory, order_remaining)
+                    order["shipped_qty"] += ship_qty
+                    shipped += ship_qty
+                    remaining_inventory -= ship_qty
+                    if order["shipped_qty"] + 1e-9 >= order["requested_qty"]:
+                        ship_week = week
+                        customer_order_rows.append(
+                            {
+                                **order,
+                                "ship_week": ship_week,
+                                "short_qty": 0.0,
+                                "status": "otif" if ship_week <= order["due_week"] else "late",
+                                "is_otif": ship_week <= order["due_week"],
+                            }
+                        )
+                        queue.popleft()
+                ending_backlog = sum(
+                    order["requested_qty"] - order["shipped_qty"] for order in queue
+                )
+                ending_backlog_by_sku[sku] = ending_backlog
+                total_backlog_shipped += min(starting_backlog, shipped)
+                total_backlog_unit_weeks += ending_backlog
+                total_late_penalty_cost += (
+                    ending_backlog * product.shortage_cost_per_unit * 0.10
+                )
+                if ending_backlog > 1e-9:
+                    stockout_sku_weeks += 1
+            else:
+                sales = min(available_inventory, demand)
+                lost = max(0.0, demand - sales)
+                shipped = sales
+                if demand > 0:
+                    customer_order_rows.append(
+                        {
+                            "order_id": f"CO-W{week:02d}-{sku}",
+                            "sku": sku,
+                            "requested_week": week,
+                            "due_week": week,
+                            "requested_qty": demand,
+                            "shipped_qty": sales,
+                            "ship_week": week if lost <= 1e-9 else None,
+                            "short_qty": lost,
+                            "status": "otif" if lost <= 1e-9 else "lost",
+                            "is_otif": lost <= 1e-9,
+                        }
+                    )
+                if lost > 0:
+                    stockout_sku_weeks += 1
+
+            finished_inventory[sku] = max(0.0, available_inventory - shipped)
             week_demand += demand
-            week_sales += sales
-            total_sales_value += sales * product.unit_value
-            total_cogs += sales * product.unit_cost
-            total_lost_sales_cost += lost * product.shortage_cost_per_unit
+            week_sales += shipped
+            if not backlog_enabled:
+                total_lost_sales_cost += lost * product.shortage_cost_per_unit
+            total_sales_value += shipped * product.unit_value
+            total_cogs += shipped * product.unit_cost
             holding_cost = finished_inventory[sku] * product.holding_cost_per_unit_week
             total_finished_holding_cost += holding_cost
-            if lost > 0:
-                stockout_sku_weeks += 1
             inventory_rows.append(
                 {
                     "policy": policy_name,
@@ -273,8 +369,9 @@ def run_policy(
                     "record_type": "finished",
                     "item": sku,
                     "demand": demand,
-                    "sales": sales,
+                    "sales": shipped,
                     "lost_sales": lost,
+                    "backlog_units": ending_backlog if backlog_enabled else 0.0,
                     "receipt_quantity": float(finished_receipts_this_week.get(sku, 0)),
                     "production_received": float(finished_receipts_this_week.get(sku, 0)),
                     "ending_inventory": finished_inventory[sku],
@@ -284,9 +381,19 @@ def run_policy(
             )
         total_demand += week_demand
         total_sales += week_sales
-        total_lost += week_demand - week_sales
+        if backlog_enabled:
+            total_lost += 0.0
+        else:
+            total_lost += week_demand - week_sales
 
         history = active_scenario.demand.iloc[: week + 1].copy()
+        future_supply: dict[int, dict[str, float]] = defaultdict(dict)
+        for supply_source in (pending_material, delayed_material_queue):
+            for arrival_week, components in supply_source.items():
+                for component, quantity in components.items():
+                    future_supply[arrival_week][component] = (
+                        future_supply[arrival_week].get(component, 0.0) + quantity
+                    )
         plan = planner.plan(
             week=week,
             history=history,
@@ -294,6 +401,8 @@ def run_policy(
             component_inventory=component_inventory,
             pending_production=pending_production,
             pending_material=pending_material,
+            future_supply=future_supply,
+            moq_by_family=moq_by_family if mps_enabled else None,
         )
         next_week = week + 1
         future_plan = plan["future_plan"]
@@ -387,6 +496,19 @@ def run_policy(
                 }
             )
 
+    for sku, queue in customer_order_queues.items():
+        for order in queue:
+            short_qty = order["requested_qty"] - order["shipped_qty"]
+            customer_order_rows.append(
+                {
+                    **order,
+                    "ship_week": None,
+                    "short_qty": short_qty,
+                    "status": "open_backlog" if backlog_enabled else "lost",
+                    "is_otif": False,
+                }
+            )
+    order_trace = pd.DataFrame(customer_order_rows)
     weeks_evaluated = max(1, active_scenario.weeks - active_scenario.train_weeks)
     inventory_trace = pd.DataFrame(inventory_rows)
     finished_trace = inventory_trace[inventory_trace["record_type"] == "finished"]
@@ -403,10 +525,12 @@ def run_policy(
     fill_rate = total_sales / max(total_demand, 1.0)
     total_cost = (
         total_production_cost
+        + total_setup_cost
         + total_purchase_cost
         + total_finished_holding_cost
         + total_component_holding_cost
         + total_lost_sales_cost
+        + total_late_penalty_cost
     )
     metrics = {
         "policy": policy_name,
@@ -417,6 +541,13 @@ def run_policy(
         "total_cogs": total_cogs,
         "lost_sales": total_lost,
         "fill_rate": fill_rate,
+        "backlog_enabled": backlog_enabled,
+        "backlog_shipped_units": total_backlog_shipped,
+        "ending_backlog_units": sum(ending_backlog_by_sku.values()),
+        "backlog_unit_weeks": total_backlog_unit_weeks,
+        "late_penalty_cost": total_late_penalty_cost,
+        "otif_rate": float(order_trace["is_otif"].mean()) if not order_trace.empty else 0.0,
+        "late_order_rate": float((order_trace["status"] == "late").mean()) if not order_trace.empty else 0.0,
         "service_level": service_level,
         "stockout_sku_weeks": stockout_sku_weeks,
         "average_finished_inventory": average_finished_inventory,
@@ -425,6 +556,8 @@ def run_policy(
         "period_inventory_turns": period_inventory_turns,
         "inventory_turns": annualized_inventory_turns,
         "capacity_utilization": total_capacity_used / max(active_scenario.capacity_minutes_per_week * weeks_evaluated, 1.0),
+        "setup_minutes": total_setup_minutes,
+        "setup_cost": total_setup_cost,
         "material_shortage_units": total_material_shortage,
         "capacity_shortage_units": total_capacity_shortage,
         "combined_shortage_units": total_combined_shortage,
@@ -452,5 +585,6 @@ def run_policy(
         inventory_trace=inventory_trace,
         metrics=metrics,
         events=pd.DataFrame(delay_events),
+        order_trace=order_trace,
     )
 

@@ -17,6 +17,7 @@ class Product:
     holding_cost_per_unit_week: float = 0.0
     shortage_cost_per_unit: float = 0.0
     setup_cost: float = 0.0
+    setup_time_min: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class Scenario:
                 "holding_cost_per_unit_week",
                 "shortage_cost_per_unit",
                 "setup_cost",
+                "setup_time_min",
             ):
                 if getattr(product, field_name) < 0:
                     raise ValueError(f"{product.sku} {field_name} must be non-negative")
@@ -118,4 +120,5 @@ class PolicyResult:
     inventory_trace: pd.DataFrame
     metrics: dict[str, Any]
     events: pd.DataFrame = field(default_factory=pd.DataFrame)
+    order_trace: pd.DataFrame = field(default_factory=pd.DataFrame)
 

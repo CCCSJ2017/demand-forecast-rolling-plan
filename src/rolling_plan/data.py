@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Mapping
 
@@ -32,6 +32,11 @@ def build_scenario(
         Product("SKU-C01", "C", 2.3, {"C02": 1, "C04": 1}, 88.0, 46.0, 0.14, 130.0, 35.0),
         Product("SKU-C02", "C", 2.0, {"C01": 1, "C04": 1}, 76.0, 40.0, 0.12, 115.0, 35.0),
         Product("SKU-C03", "C", 1.6, {"C03": 1}, 58.0, 31.0, 0.10, 90.0, 25.0),
+    )
+    family_setup_minutes = {"A": 20.0, "B": 30.0, "C": 15.0}
+    products = tuple(
+        replace(product, setup_time_min=family_setup_minutes.get(product.family, 20.0))
+        for product in products
     )
     week_index = np.arange(weeks)
     demand = pd.DataFrame(index=week_index)
